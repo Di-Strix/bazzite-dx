@@ -95,16 +95,12 @@ jobs:
       - uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         if: steps.version.outputs.skip != 'true'
 
-      # podman storage on BTRFS: chunked images need many layers and reflinks.
-      - uses: ublue-os/container-storage-action@dc1f4c8f17b672069e921f001132f7cf98a423a6 # main
-        if: steps.version.outputs.skip != 'true'
-
       - name: Build
         if: steps.version.outputs.skip != 'true'
         run: |
           set -euo pipefail
 
-          sudo -H buildah build \
+          buildah build \
             --build-arg "BASE_IMAGE=ghcr.io/${SOURCE_ORG}/${IMAGE_NAME}:${SOURCE_TAG}" \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.version=${{ steps.version.outputs.version }}" \
@@ -119,7 +115,7 @@ jobs:
           set -euo pipefail
 
           # Empties /run and /tmp, keeping the directories themselves.
-          sudo -H buildah unshare bash -euo pipefail -c '
+          buildah unshare bash -euo pipefail -c '
             container=$(buildah from "$1")
             mnt=$(buildah mount "$container")
             rm -rf "$mnt"/run/.* "$mnt"/run/* "$mnt"/tmp/.* "$mnt"/tmp/* || true
@@ -128,12 +124,12 @@ jobs:
           ' bash raw-img
 
           out=$(mktemp -d -t rechunk-XXXXXXXX)
-          sudo -H podman image inspect raw-img > "$out/chunkah-config.json"
+          podman image inspect raw-img > "$out/chunkah-config.json"
 
-          sudo -H podman run --rm \
+          podman run --rm \
             --mount=type=image,src=localhost/raw-img,target=/chunkah \
-            --volume "$out/chunkah-config.json:/chunkah-config.json:ro,Z" \
-            --volume "$out:/run/out:Z" \
+            --volume "$out/chunkah-config.json:/chunkah-config.json:ro" \
+            --volume "$out:/run/out" \
             "$CHUNKAH_IMAGE" \
             build --verbose --max-layers 256 \
               --prune /sysroot/ --prune /run/ \
@@ -141,15 +137,15 @@ jobs:
               --config /chunkah-config.json \
               --output oci:/run/out/chunked
 
-          chunked_id=$(sudo -H podman pull "oci:${out}/chunked")
-          sudo -H podman tag "$chunked_id" localhost/chunked-img
-          sudo -H podman rmi -f raw-img || true
-          sudo rm -rf "$out"
+          chunked_id=$(podman pull "oci:${out}/chunked")
+          podman tag "$chunked_id" localhost/chunked-img
+          podman rmi -f raw-img || true
+          rm -rf "$out"
 
       - name: Login to GHCR
         if: steps.version.outputs.skip != 'true'
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | sudo -H podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
       - name: Push
@@ -161,17 +157,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          sudo -H podman push --digestfile=/tmp/digestfile localhost/chunked-img \
+          podman push --digestfile=/tmp/digestfile localhost/chunked-img \
             "docker://${OUTPUT_IMAGE}:${VERSION}"
 
-          digest=$(sudo cat /tmp/digestfile)
+          digest=$(cat /tmp/digestfile)
           if [[ -z "${digest}" ]]; then
             echo "push reported success but wrote no digest" >&2
             exit 1
           fi
 
           for tag in latest stable "stable-${VERSION}" "stable-${MAJOR}"; do
-            sudo -H skopeo copy "docker://${OUTPUT_IMAGE}@${digest}" "docker://${OUTPUT_IMAGE}:${tag}"
+            skopeo copy "docker://${OUTPUT_IMAGE}@${digest}" "docker://${OUTPUT_IMAGE}:${tag}"
             echo "${OUTPUT_IMAGE}:${tag}" >> "$GITHUB_STEP_SUMMARY"
           done
 
