@@ -1,26 +1,20 @@
 name: Build Bazzite DX
 on:
-  repository_dispatch:
-    types:
-      - build
-  merge_group:
-  pull_request:
+  schedule:
+    - cron: "00 6 * * 1" # 6:00 UTC Monday
   workflow_dispatch:
 
 env:
-  IMAGE_NAME: "${{ github.event.repository.name }}" # the name of the image produced by this build, matches repo names
-  IMAGE_DESC: "${{ github.event.repository.description }}"
-  IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}" # do not edit
-  ARTIFACTHUB_LOGO_URL: "https://avatars.githubusercontent.com/u/187439889?s=200&v=4"
-
-  # The tag used in the image from which we base of.
-  # ex.: ghcr.io/org/image:IMAGE_SOURCE_TAG
-  IMAGE_SOURCE_TAG: "stable"
   SOURCE_ORG: "ublue-os"
-  SOURCE_REPO: "bazzite"
+  SOURCE_TAG: "stable"
+
+  # chunkah re-derives the layer set. Keep this pin and --max-layers identical
+  # to upstream (https://github.com/ublue-os/bazzite/blob/main/build.py) so
+  # unchanged chunks keep upstream's digests.
+  CHUNKAH_IMAGE: "quay.io/coreos/chunkah:latest@sha256:8b56578258d1d10d3e1c7b0f71a4d05317c5fde331c4f483576a1b60e65f0cea"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}-${{ inputs.brand_name}}-${{ inputs.stream_name }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -32,278 +26,170 @@ jobs:
       fail-fast: false
       matrix:
         base_image:
-          - bazzite-deck
-          # - bazzite-deck-gnome
-          # - bazzite-deck-nvidia-gnome
-          # - bazzite-deck-nvidia
+          - bazzite-dx
+          # - bazzite-dx-gnome
+          # - bazzite-dx-nvidia
+          # - bazzite-dx-nvidia-gnome
 
     env:
-      BASE_IMAGE: ${{ matrix.base_image }}
+      IMAGE_NAME: ${{ matrix.base_image }}
 
     permissions:
       contents: read
       packages: write
-      id-token: write
 
     steps:
-      # These stage versions are pinned by https://github.com/renovatebot/renovate
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Show disk space
-        run: sudo df -h
-
-      - name: Check if /mnt is there
-        id: check_mnt
-        run: |
-          if sudo mountpoint /mnt; then
-            echo "mnt_is_there=1" >>$GITHUB_OUTPUT
-          else
-            echo "mnt_is_there=0" >>$GITHUB_OUTPUT
-          fi
-
-      - name: Free Disk Space (Ubuntu)
-        if: ${{ steps.check_mnt.outputs.mnt_is_there == '1' }}
-        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-
-      - name: Mount BTRFS for podman storage
-        uses: ublue-os/container-storage-action@dc1f4c8f17b672069e921f001132f7cf98a423a6 # main
-        if: ${{ steps.check_mnt.outputs.mnt_is_there == '1' }}
-
-      # OUTPUTS:
-      #   - SOURCE_VERSION: version of the source image. Ex.: testing-41.20250312
-      #   - SOURCE_VERSION_MAJOR: major version. Used to identify big releases. Ex.: 41
-      - name: Get image major version
-        id: fetch_source_meta
+      # Check upstream digest/version first so unchanged scheduled runs exit immediately.
+      - name: Resolve version
+        id: version
         env:
-          org: ${{ env.SOURCE_ORG }}
-          IMAGE_SOURCE_TAG: ${{ env.IMAGE_SOURCE_TAG || 'latest' }}
+          BASE: ghcr.io/${{ env.SOURCE_ORG }}/${{ matrix.base_image }}:${{ env.SOURCE_TAG }}
+          RAW_OUTPUT_IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.base_image }}
         run: |
-          set -x
-          # SOURCE_VERSION_MAJOR must be a number
-          declare -i SOURCE_VERSION_MAJOR=0
+          set -euo pipefail
 
-          # There are some ways to get the major release from an image.
-          # First method: `skopeo inspect` and annotations.
+          # OCI/GHCR image paths must be lowercase (e.g. mixed-case GitHub owners).
+          OUTPUT_IMAGE="${RAW_OUTPUT_IMAGE,,}"
+          echo "OUTPUT_IMAGE=${OUTPUT_IMAGE}" >> "$GITHUB_ENV"
 
-          SOURCE_VERSION=$(
-                skopeo inspect --no-tags --raw --config \
-                "docker://ghcr.io/${org}/${BASE_IMAGE}:${IMAGE_SOURCE_TAG}" | \
-                jq -r '.config.Labels["org.opencontainers.image.version"]'
-          )
-          if [[ -z $SOURCE_VERSION ]]; then
-            echo "::error::$SOURCE_VERSION was not fetched correctly: $SOURCE_VERSION=${$SOURCE_VERSION}"
-            exit 1
-          fi
-          echo "SOURCE_VERSION=$SOURCE_VERSION" >>$GITHUB_OUTPUT
-
-          SOURCE_VERSION_MAJOR=$([[ ${SOURCE_VERSION} =~ ^(.*-)?([[:digit:]]+) ]] && echo "${BASH_REMATCH[-1]}")
-          _status=$?
-          unset -v _tag
-
-          if [[ $_status -ne 0 ]] || [[ -z ${SOURCE_VERSION_MAJOR} ]] || (( SOURCE_VERSION_MAJOR <= 0 )); then
-            echo "::error::SOURCE_VERSION_MAJOR was not fetched correctly: SOURCE_VERSION_MAJOR=${SOURCE_VERSION_MAJOR}"
+          version=$(skopeo inspect --no-tags --raw --config "docker://${BASE}" |
+            jq -r '.config.Labels["org.opencontainers.image.version"]')
+          digest=$(skopeo inspect --no-tags --format '{{.Digest}}' "docker://${BASE}")
+          major="${version##*-}"
+          major="${major%%.*}"
+          if [[ -z "${digest}" ]] || ! [[ "${major}" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not read version/digest from ${BASE} (version=${version} major=${major})"
             exit 1
           fi
 
-          echo "SOURCE_VERSION_MAJOR=$SOURCE_VERSION_MAJOR" >>$GITHUB_OUTPUT
+          skip=false
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            last=$(skopeo inspect --no-tags --raw --config "docker://${OUTPUT_IMAGE}:stable" 2>/dev/null |
+              jq -r '.config.Labels["org.opencontainers.image.base.digest"] // empty')
+            if [[ "${last}" == "${digest}" ]]; then
+              skip=true
+              echo "Upstream unchanged since last publish (${digest}); skipping."
+            fi
+          fi
+          echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+          if [[ "${skip}" == "true" ]]; then
+            exit 0
+          fi
 
-      - name: Generate output image ref
-        id: gen_image_ref
-        run: |
-          echo "IMAGE_NAME=${BASE_IMAGE/bazzite/bazzite-dx}" | sed 's/-deck//' | tee -a "$GITHUB_ENV"
+          tag="${version}"
+          counter=0
+          while skopeo inspect --no-tags "docker://${OUTPUT_IMAGE}:${tag}" >/dev/null 2>&1; do
+            counter=$(( counter + 1 ))
+            tag="${version}.${counter}"
+          done
 
-      # Generate a file with all the build-args passed to buildah
-      - name: Prepare build args file
-        run: |
-          cat <<'EOF' >>build_args.txt
-          BASE_IMAGE=ghcr.io/${{ env.SOURCE_ORG }}/${{ matrix.base_image }}:${{ env.IMAGE_SOURCE_TAG || 'latest' }}
-          IMAGE_NAME=${{ env.IMAGE_NAME }}
-          IMAGE_VENDOR=${{ github.repository_owner }}
-          EOF
+          echo "version=${tag}" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "major=${major}" >> "$GITHUB_OUTPUT"
+          echo "Patched ${version} -> ${tag}"
 
-      # Build image using buildah and save it to raw-img
-      - name: Build Image
-        id: build_image
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.version.outputs.skip != 'true'
+
+      # The base image is ~5 GiB; the runner runs out of disk without this.
+      - uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        if: steps.version.outputs.skip != 'true'
+
+      # podman storage on BTRFS: chunked images need many layers and reflinks.
+      - uses: ublue-os/container-storage-action@dc1f4c8f17b672069e921f001132f7cf98a423a6 # main
+        if: steps.version.outputs.skip != 'true'
+
+      - name: Build
+        if: steps.version.outputs.skip != 'true'
         run: |
+          set -euo pipefail
+
           sudo -E buildah build \
-            --build-arg-file build_args.txt \
+            --build-arg "BASE_IMAGE=ghcr.io/${SOURCE_ORG}/${IMAGE_NAME}:${SOURCE_TAG}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.version=${{ steps.version.outputs.version }}" \
+            --label "org.opencontainers.image.created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" \
+            --label "org.opencontainers.image.base.digest=${{ steps.version.outputs.digest }}" \
+            --label "containers.bootc=1" \
             --tag raw-img .
 
-      # Relabel the image with Bazzite DX labels
-      - name: Apply Labels
-        id: relabel
-        env:
-          IMAGE_LABELS: |
-            io.artifacthub.package.readme-url=https://raw.githubusercontent.com/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}/refs/heads/main/README.md
-            org.opencontainers.image.description=${{ env.IMAGE_DESC }}
-            org.opencontainers.image.documentation=https://raw.githubusercontent.com/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}/refs/heads/main/README.md
-            org.opencontainers.image.source=https://github.com/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}/blob/main/Containerfile
-            org.opencontainers.image.title=${{ env.IMAGE_NAME }}
-            org.opencontainers.image.url=https://github.com/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
-            org.opencontainers.image.vendor=${{ github.repository_owner }}
-            io.artifacthub.package.deprecated=false
-            io.artifacthub.package.keywords=bootc,ublue,universal-blue
-            io.artifacthub.package.license=Apache-2.0
-            io.artifacthub.package.logo-url=${{ env.ARTIFACTHUB_LOGO_URL }}
-            io.artifacthub.package.prerelease=false
-            containers.bootc=1
+      - name: Rechunk
+        if: steps.version.outputs.skip != 'true'
         run: |
-          version="${{ steps.fetch_source_meta.outputs.SOURCE_VERSION_MAJOR }}.$(date +%Y%m%d)"
+          set -euo pipefail
 
-          # Figure out config
-          mapfile -t labels <<< "$IMAGE_LABELS"
-          labels+=(
-            "org.opencontainers.image.version=$version"
-            "org.opencontainers.image.created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-          )
+          # Empties /run and /tmp, keeping the directories themselves.
+          sudo buildah unshare bash -euo pipefail -c '
+            container=$(buildah from "$1")
+            mnt=$(buildah mount "$container")
+            rm -rf "$mnt"/run/.* "$mnt"/run/* "$mnt"/tmp/.* "$mnt"/tmp/* || true
+            buildah umount "$container"
+            buildah commit --identity-label=false --rm "$container" "$1"
+          ' bash raw-img
 
-          # Apply config to labels and annotations
-          container=$(sudo buildah from raw-img)
-          for line in "${labels[@]}"; do
-            [ -z "$line" ] && continue
-            sudo buildah config --label "$line" --annotation "$line" "$container"
-          done
-          sudo buildah commit --identity-label=false --rm $container raw-img
+          out=$(mktemp -d -t rechunk-XXXXXXXX)
+          sudo podman image inspect raw-img > "$out/chunkah-config.json"
 
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          sudo podman run --rm \
+            --mount=type=image,src=localhost/raw-img,target=/chunkah \
+            --volume "$out/chunkah-config.json:/chunkah-config.json:ro,Z" \
+            --volume "$out:/run/out:Z" \
+            "$CHUNKAH_IMAGE" \
+            build --verbose --max-layers 256 \
+              --prune /sysroot/ --prune /run/ \
+              --label ostree.commit- --label ostree.final-diffid- \
+              --config /chunkah-config.json \
+              --output oci:/run/out/chunked
 
-      # Reprocess raw-img using rechunker which will delete it
-      - name: Run Rechunker
-        id: rechunk
+          chunked_id=$(sudo podman pull "oci:${out}/chunked")
+          sudo podman tag "$chunked_id" localhost/chunked-img
+          sudo podman rmi -f raw-img || true
+          sudo rm -rf "$out"
+
+      - name: Login to GHCR
+        if: steps.version.outputs.skip != 'true'
         run: |
-          container=$(sudo buildah from raw-img)
-          mnt=$(sudo buildah mount $container)
-          sudo bash -c "rm -rf $mnt/run/.* $mnt/run/* $mnt/tmp/.* $mnt/tmp/*"
-          sudo buildah umount $container
-          sudo buildah commit --identity-label=false --rm $container raw-img
+          echo "${{ secrets.GITHUB_TOKEN }}" | sudo podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
-          sudo podman run --rm --privileged --volume /var/lib/containers:/var/lib/containers \
-              localhost/raw-img \
-              rpm-ostree compose build-chunked-oci \
-              --bootc --max-layers 127 --format-version 2 \
-              --from localhost/raw-img --output containers-storage:localhost/chunked-img
-          sudo podman untag raw-img
-
-          echo "ref=containers-storage:localhost/chunked-img" >> "$GITHUB_OUTPUT"
-
-      # Generate tags after relabel runs
-      - name: Generate tags
-        id: generate-tags
-        shell: bash
-        run: |
-          # Common vars for generating tags
-          VERSION_TAG="${{ steps.relabel.outputs.version }}"
-
-          BUILD_TAGS=("stable-${VERSION_TAG}" "latest" "stable" "stable-${{ steps.fetch_source_meta.outputs.SOURCE_VERSION_MAJOR }}")
-
-          echo "Generated the following build tags: "
-          for TAG in "${BUILD_TAGS[@]}"; do
-              echo "${TAG}"
-          done
-          echo "alias_tags=${BUILD_TAGS[*]}" >> $GITHUB_OUTPUT
-
-      # These `if` statements are so that pull requests for your custom images do not make it publish any packages under your name without you knowing
-      # They also check if the runner is on the default branch so that things like the merge queue (if you enable it), are going to work
-      - name: Login to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        run: |
-          echo ${{ secrets.GITHUB_TOKEN }} | sudo podman login ghcr.io -u ${{ github.actor }} --password-stdin
-          echo ${{ secrets.GITHUB_TOKEN }} | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      # Workaround bug where capital letters in your GitHub username make it impossible to push to GHCR.
-      # https://github.com/macbre/push-to-ghcr/issues/12
-      - name: Lowercase Image and Registry
-        id: lowercase
-        env:
-          IMAGE_REGISTRY: ${{ env.IMAGE_REGISTRY }}
-          IMAGE_NAME: ${{ env.IMAGE_NAME }}
-        run: |
-          set -x
-          echo "registry=${IMAGE_REGISTRY,,}" >> $GITHUB_OUTPUT
-          echo "image=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
-
-      # Push the image to GHCR (Image Registry)
-      - name: Push to GHCR
+      - name: Push
+        if: steps.version.outputs.skip != 'true'
         id: push
-        if: github.event_name != 'pull_request'
-        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
         env:
-          ALIAS_TAGS: ${{ steps.generate-tags.outputs.alias_tags }}
-          OUTPUT_IMAGE: ${{ steps.lowercase.outputs.registry }}/${{ steps.lowercase.outputs.image }}
-          RECHUNK_REF: ${{ steps.rechunk.outputs.ref }}
-          VERSION: ${{ steps.relabel.outputs.version }}
-        with:
-          max_attempts: 3
-          retry_wait_seconds: 15
-          timeout_minutes: 10
-          command: |
-            set -euo pipefail
+          VERSION: ${{ steps.version.outputs.version }}
+          MAJOR: ${{ steps.version.outputs.major }}
+        run: |
+          set -euo pipefail
 
-            log_sum() { echo "$1" >> $GITHUB_STEP_SUMMARY; }
-            log_sum '# Push to GHCR result'
-            log_sum '```'
+          sudo podman push --digestfile=/tmp/digestfile localhost/chunked-img \
+            "docker://${OUTPUT_IMAGE}:${VERSION}"
 
-            push_version() {
-              sudo podman push --digestfile=/tmp/digestfile \
-                "${RECHUNK_REF#containers-storage:}" "docker://${OUTPUT_IMAGE}:${VERSION}"
-            }
-            push_version
-            push_version
-            log_sum "${OUTPUT_IMAGE}:${VERSION}"
+          digest=$(sudo cat /tmp/digestfile)
+          if [[ -z "${digest}" ]]; then
+            echo "push reported success but wrote no digest" >&2
+            exit 1
+          fi
 
-            digest="$(sudo cat /tmp/digestfile)"
-            if [[ -z "$digest" ]]; then
-              echo "push reported success but wrote no digest" >&2
-              exit 1
-            fi
+          for tag in latest stable "stable-${VERSION}" "stable-${MAJOR}"; do
+            sudo skopeo copy "docker://${OUTPUT_IMAGE}@${digest}" "docker://${OUTPUT_IMAGE}:${tag}"
+            echo "${OUTPUT_IMAGE}:${tag}" >> "$GITHUB_STEP_SUMMARY"
+          done
 
-            # Tag every alias off the pushed digest so all tags and the
-            # signature resolve to the exact same manifest.
-            for tag in ${ALIAS_TAGS}; do
-              sudo skopeo copy "docker://${OUTPUT_IMAGE}@${digest}" "docker://${OUTPUT_IMAGE}:$tag"
-              log_sum "${OUTPUT_IMAGE}:$tag"
-            done
-            log_sum '```'
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "${OUTPUT_IMAGE}:${VERSION}" >> "$GITHUB_STEP_SUMMARY"
 
-            echo "digest=${digest}" >> $GITHUB_OUTPUT
-
-      # This section is optional and only needs to be enabled if you plan on distributing
-      # your project for others to consume. You will need to create a public and private key
-      # using Cosign and save the private key as a repository secret in Github for this workflow
-      # to consume. For more details, review the image signing section of the README.
       - name: Install Cosign
-        if: github.event_name != 'pull_request'
+        if: steps.version.outputs.skip != 'true'
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
         with:
           cosign-release: "v3.1.3"
 
-      - name: Sign container image
-        if: github.event_name != 'pull_request'
+      - name: Sign
+        if: steps.version.outputs.skip != 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
         run: |
           cosign sign -y --key env://COSIGN_PRIVATE_KEY \
             --new-bundle-format=false --use-signing-config=false \
-            ${{ steps.lowercase.outputs.registry }}/${{ steps.lowercase.outputs.image }}@${{ steps.push.outputs.digest }}
-        env:
-          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
-
-  check:
-    name: Check all builds successful
-    if: always()
-    runs-on: ubuntu-latest
-    needs: [build_push]
-    steps:
-      - name: Check Jobs
-        env:
-          JOBS: ${{ toJson(needs) }}
-        run: |
-          echo "Job status:"
-          echo $JOBS | jq -r 'to_entries[] | " - \(.key): \(.value.result)"'
-
-          for i in $(echo $JOBS | jq -r 'to_entries[] | .value.result'); do
-            if [ "$i" != "success" ] && [ "$i" != "skipped" ]; then
-              echo ""
-              echo "Status check not okay!"
-              exit 1
-            fi
-          done
+            "${OUTPUT_IMAGE}@${DIGEST}"

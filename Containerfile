@@ -1,4 +1,4 @@
-ARG BASE_IMAGE
+ARG BASE_IMAGE=ghcr.io/ublue-os/bazzite-dx:stable
 
 FROM scratch AS ctx
 
@@ -6,9 +6,6 @@ COPY system_files /files
 COPY build_files /build_files
 
 FROM ${BASE_IMAGE}
-
-ARG IMAGE_NAME="${IMAGE_NAME:-bazzite-dx}"
-ARG IMAGE_VENDOR="${IMAGE_VENDOR:-ublue-os}"
 
 RUN --mount=type=tmpfs,dst=/tmp \
   --mount=type=bind,from=ctx,source=/,target=/run/context \
