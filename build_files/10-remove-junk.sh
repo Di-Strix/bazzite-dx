@@ -14,8 +14,13 @@ dnf5 remove -y \
     kf6-oxygen-icons \
     oxygen-icon-theme
 
-sed -i -E "s/'com\.gerbilsoft\.rom-properties\.rp-config\.desktop'(, *)?//" /etc/dconf/db/distro.d/01-bazzite-desktop-silverblue-folders
-sed -i -E "s/'bbrew\.desktop'(, *)?//" /etc/dconf/db/distro.d/01-bazzite-desktop-silverblue-folders
+DCONF_FOLDERS="/etc/dconf/db/distro.d/01-bazzite-desktop-silverblue-folders"
+if [[ -f "${DCONF_FOLDERS}" ]]; then
+    sed -i -E "s/'com\.gerbilsoft\.rom-properties\.rp-config\.desktop'(, *)?//" "${DCONF_FOLDERS}"
+    sed -i -E "s/'bbrew\.desktop'(, *)?//" "${DCONF_FOLDERS}"
+    sed -i -E "s/, *\]/]/g" "${DCONF_FOLDERS}"
+    dconf update
+fi
 
 rm -f \
     /usr/share/ublue-os/user-setup.hooks.d/11-vscode-extensions.sh \
