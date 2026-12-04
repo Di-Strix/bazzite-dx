@@ -2,43 +2,19 @@
 
 set -eo pipefail
 
-CONTEXT_PATH="$(realpath "$(dirname "$0")/..")" # should return /run/context
-BUILD_SCRIPTS_PATH="$(realpath "$(dirname $0)")"
-MAJOR_VERSION_NUMBER="$(sh -c '. /usr/lib/os-release ; echo $VERSION_ID')"
-SCRIPTS_PATH="$(realpath "$(dirname "$0")/scripts")"
-export CONTEXT_PATH
-export SCRIPTS_PATH
-export MAJOR_VERSION_NUMBER
+here="$(dirname "$0")"
+CONTEXT_PATH="$(realpath "$here/..")"
+STAGES_PATH="$(realpath "$here")"
 
-run_buildscripts_for() {
-	WHAT=$1
-	shift
-	# Complex "find" expression here since there might not be any overrides
-	# Allows us to numerically sort scripts by stuff like "01-packages.sh" or whatever
-	# CUSTOM_NAME is required if we dont need or want the automatic name
-	find "${BUILD_SCRIPTS_PATH}/$WHAT" -maxdepth 1 -iname "*-*.sh" -type f -print0 | sort --zero-terminated --sort=human-numeric | while IFS= read -r -d $'\0' script ; do
-		if [ "${CUSTOM_NAME}" != "" ] ; then
-			WHAT=$CUSTOM_NAME
-		fi
-		printf "::group:: ===$WHAT-%s===\n" "$(basename "$script")"
-		"$(realpath $script)"
-		printf "::endgroup::\n"
-	done
-}
+if [ -n "$(find "${CONTEXT_PATH}/files" -type f ! -name '.gitkeep' -print -quit)" ]; then
+  printf '::group:: ===file-copying===\n'
+  cp -avf "${CONTEXT_PATH}/files/." /
+  printf '::endgroup::\n'
+fi
 
-copy_systemfiles_for() {
-	WHAT=$1
-	shift
-	DISPLAY_NAME=$WHAT
-	if [ "${CUSTOM_NAME}" != "" ] ; then
-		DISPLAY_NAME=$CUSTOM_NAME
-	fi
-	printf "::group:: ===%s-file-copying===\n" "${DISPLAY_NAME}"
-	cp -avf "${CONTEXT_PATH}/$WHAT/." /
-	printf "::endgroup::\n"
-}
-
-CUSTOM_NAME="base"
-copy_systemfiles_for files
-run_buildscripts_for .
-CUSTOM_NAME=
+while IFS= read -r -d '' script; do
+  printf '::group:: ===%s===\n' "$(basename "$script")"
+  "$script"
+  printf '::endgroup::\n'
+done < <(find "${STAGES_PATH}" -maxdepth 1 -iname '*-*.sh' -type f -print0 |
+  sort -z -V)
