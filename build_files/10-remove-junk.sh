@@ -9,7 +9,7 @@ dnf5 remove -y \
     "rom-properties-*" \
     krunner-bazaar \
     tesseract-devel \
-    "tesseract-langpack-*" \
+    tesseract-langpack-{ces,chi_sim,chi_sim_vert,chi_tra,chi_tra_vert,deu,ell,fra,ita,jpn,jpn_vert,nld,pol,por,rus,spa,tur} \
     plasma-oxygen \
     kf6-oxygen-icons \
     oxygen-icon-theme
